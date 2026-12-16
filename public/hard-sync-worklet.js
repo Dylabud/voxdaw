@@ -58,6 +58,28 @@ const PAN_TAU_SEC  = 0.020;  // per-block smoothing of each voice's pan position
 const PAN_LO_HZ    = 27.5;   // A0 — hard left at full spread
 const PAN_OCTAVES  = Math.log2(4186.01 / 27.5); // A0 → C8
 
+// ── Band-limiting (Vox Phase 138) ──
+// A naive saw/pulse jumps instantly, which contains harmonics far above what the
+// sample rate can hold; they fold back down as inharmonic "aliasing" (the harsh,
+// buzzy, out-of-tune fizz on high notes). PolyBLEP smooths each JUMP over the two
+// samples around it with a tiny polynomial (the classic band-limited step), and
+// polyBLAMP does the same for each sudden change of SLOPE (triangle corners, and the
+// SHAPE warp's bends). Inputs: t = phase distance past the event (0..1, wrapping),
+// dt = phase advance per sample. Both are 0 except within one sample of the event,
+// so the waveform is untouched everywhere else (and a low note is barely touched).
+function blep(t, dt) {
+  if (t < dt)     { t /= dt;           return t + t - t * t - 1; }
+  if (t > 1 - dt) { t = (t - 1) / dt;  return t * t + t + t + 1; }
+  return 0;
+}
+// Normalised so blamp(…)·dt·(slope change per cycle) is the correction (the
+// integral of blep: ±t³/6; /3 would double it — measured: alias rises again).
+function blamp(t, dt) {
+  if (t < dt)     { t = t / dt - 1;     return -t * t * t / 6; }
+  if (t > 1 - dt) { t = (t - 1) / dt + 1; return t * t * t / 6; }
+  return 0;
+}
+
 class HardSyncProcessor extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
@@ -74,6 +96,7 @@ class HardSyncProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._prevMasterSample = 0;
+    this._syncArmed = true;   // see the reset test in process()
     // Voice slots (see header). Slot 0 starts as the mono voice 'm'.
     this._ids    = new Array(MAX_SLOTS).fill(null);
     this._phase  = new Float64Array(MAX_SLOTS);   // normalized phase [0, 1)
@@ -147,6 +170,13 @@ class HardSyncProcessor extends AudioWorkletProcessor {
     const w          = shape < 0.001 ? 0.001 : (shape > 0.999 ? 0.999 : shape);
     const syncOn     = parameters.syncEnabled[0] > 0.5;
     const TWO_PI     = 2 * Math.PI;
+    // SHAPE warp slopes (d warped-phase / d phase) on each side of the bend at w,
+    // and the slope changes they make at the wrap (phase 0) and at w — per waveform,
+    // in waveform units per cycle. All zero at w = 0.5 except the triangle's corners.
+    const kA = 0.5 / w, kB = 0.5 / (1 - w);
+    const dSawWrap = 2 * (kA - kB), dSawW = 2 * (kB - kA);
+    const dTriWrap = 4 * (kA + kB), dTriW = -4 * (kA + kB);
+    const dSinWrap = TWO_PI * (kA - kB), dSinW = TWO_PI * (kA - kB);
     const invSR      = 1 / sampleRate;
     const n = sinL.length;
 
@@ -184,7 +214,14 @@ class HardSyncProcessor extends AudioWorkletProcessor {
       // Hard-sync reset: large downward jump in the master = its cycle reset.
       // Resets every voice — they all share the one analog core's sync input.
       const m = masterCh ? masterCh[i] : 0;
-      const reset = syncOn && this._prevMasterSample > 0 && m < this._prevMasterSample - 0.5;
+      // A band-limited master (Vox Phase 138 — every VCO's own outs are now) spreads
+      // its jump over two samples, both of which can drop > 0.5: only the FIRST fires,
+      // and the detector re-arms once the master stops falling. Without this a synced
+      // VCO reset twice per cycle above ~1 kHz (measured: 3998 resets/s at 2 kHz).
+      const prevM = this._prevMasterSample;
+      const reset = syncOn && this._syncArmed && prevM > 0 && m < prevM - 0.5;
+      if (reset) this._syncArmed = false;
+      else if (m >= prevM) this._syncArmed = true;
       this._prevMasterSample = m;
 
       const f = Math.max(0.0001, (freqIsAr ? freqArr[i] : freqArr[0])) * detuneRatio * invSR;
@@ -201,16 +238,30 @@ class HardSyncProcessor extends AudioWorkletProcessor {
           gain[s] = g;
         }
         if (reset) phase[s] = 0;
+        const dt = f * ratio[s];
         // SHAPE: warp the phase so its midpoint (0.5) lands at w, then read all four
         // waveforms from the warped phase → sine leans (phase distortion), triangle
         // skews toward a ramp, saw bends, pulse duty = w. Continuous & monotonic, so
         // the saw reset edge (hard-sync-out source) stays sharp.
         const ph = phase[s];
         const wp = ph < w ? 0.5 * (ph / w) : 0.5 + 0.5 * (ph - w) / (1 - w);
-        const vSin = Math.sin(TWO_PI * wp);
-        const vTri = 1 - 4 * Math.abs(wp - 0.5);
-        const vSaw = 2 * wp - 1;
-        const vPul = wp < 0.5 ? 1 : -1;
+        let vSin = Math.sin(TWO_PI * wp);
+        let vTri = 1 - 4 * Math.abs(wp - 0.5);
+        let vSaw = 2 * wp - 1;
+        let vPul = wp < 0.5 ? 1 : -1;
+        // Band-limit the events: the wrap (phase 0) and the SHAPE bend / pulse edge
+        // (phase w). Skipped on a hard-sync reset sample (that jump's size and
+        // position are different — sync stays naive) and above dt 0.5 (beyond
+        // Nyquist there is nothing left to save).
+        if (!reset && dt < 0.5) {
+          const tW = ph >= w ? ph - w : ph - w + 1;      // phase past the bend at w
+          const bWrap = blep(ph, dt), bW = blep(tW, dt);
+          const aWrap = blamp(ph, dt) * dt, aW = blamp(tW, dt) * dt;
+          vSaw += -bWrap + dSawWrap * aWrap + dSawW * aW;
+          vPul += bWrap - bW;
+          vTri += dTriWrap * aWrap + dTriW * aW;
+          vSin += dSinWrap * aWrap + dSinW * aW;
+        }
         if (panned) {
           const p  = pan[s];
           const gl = g * (p > 0 ? 1 - p : 1);   // balance law: centre = unity both sides

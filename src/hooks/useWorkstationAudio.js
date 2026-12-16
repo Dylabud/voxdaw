@@ -184,7 +184,12 @@ export default function useWorkstationAudio({ tracks, regions, notes, bpm, perfo
 
   // Inline-synced (the mappingsRef pattern) so Part callbacks — which live
   // for the Part's lifetime — always call the current helpers.
-  const noteLifecycleRef = useRef({ onNoteScheduled: () => {} });
+  // playbackOn: true only while the WORKSTATION itself is playing (its own play
+  // button / a take's backing). The Transport is shared with the Vox Modular, whose
+  // POWER ON starts it too — without this gate a powered-on Vox resumed the project
+  // from wherever it was paused. Part callbacks and audio regions check it at fire
+  // time; the shell is its single writer via setPlaybackOn.
+  const noteLifecycleRef = useRef({ onNoteScheduled: () => {}, playbackOn: false });
   noteLifecycleRef.current.onNoteScheduled = (trackId, startSec, durSec) => {
     connectTrack(trackId);
     bumpActivity(trackId, startSec + durSec + (tailByTrackIdRef.current.get(trackId) ?? 2));
@@ -354,7 +359,7 @@ export default function useWorkstationAudio({ tracks, regions, notes, bpm, perfo
   // at t): what's left of every window part, through the CURRENT tempo map.
   const scheduleRegionAudio = useCallback((r, t) => {
     stopRegionAudio(r.id, t);
-    if (!isAudioRegion(r)) return;
+    if (!isAudioRegion(r) || !noteLifecycleRef.current.playbackOn) return;
     const clip = getClip(r.audio.clipId);
     const fadeGain = fadeGainsByRegionIdRef.current.get(r.id);
     if (!clip || !fadeGain || fadeGain.disposed) return;
@@ -1681,8 +1686,18 @@ export default function useWorkstationAudio({ tracks, regions, notes, bpm, perfo
     };
   }, []);
 
+  // Shell-owned playback gate (see noteLifecycleRef). Turning it off also cuts
+  // audio regions that are already playing or waiting to start.
+  const setPlaybackOn = useCallback((on) => {
+    noteLifecycleRef.current.playbackOn = !!on;
+    if (!on) {
+      const now = Tone.now();
+      for (const rid of audioSourcesByRegionIdRef.current.keys()) stopRegionAudio(rid, now);
+    }
+  }, [stopRegionAudio]);
+
   return {
-    silenceAll, recomputeFades, loadingTrackIds,
+    silenceAll, recomputeFades, loadingTrackIds, setPlaybackOn,
     auditionAttack, auditionRelease, auditionReleaseAll,
     auditionPrime: ensureAuditionSynth,
     applyAutomationValue,
@@ -1823,6 +1838,9 @@ function makePartCallback(synth, liveSources, isDrum = false,
                           regionId = null, regionStateRef = null, audibleTracksRef = null,
                           noteLifecycleRef = null, mapRef = null, glideCtxRef = null) {
   return (time, ev) => {
+    // The Workstation isn't playing — the shared Transport was started by someone
+    // else (the Vox Modular's POWER ON). Stay silent.
+    if (noteLifecycleRef?.current && !noteLifecycleRef.current.playbackOn) return;
     // Note duration through the tempo map: event time/duration are "<ticks>i"
     // strings, so the note's real length under a tempo ramp is the map's
     // seconds difference across its tick span. toSeconds(ev.duration) is the

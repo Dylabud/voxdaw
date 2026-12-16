@@ -53,7 +53,7 @@ All connections carry one of two signal classes. The patch cable simulator must 
 | Sawtooth OUT | Output | AUDIO | Brightest, richest. All harmonics. Classic Moog bass/lead. |
 | Square OUT | Output | AUDIO | Hollow, woody. Odd harmonics only. |
 
-**Engine (Moog Phase 68b — worklet CORE):** the VCO is no longer a `Tone.Oscillator`. Its core is the `hard-sync-worklet.js` AudioWorklet: **one phase accumulator emits all four waveforms simultaneously** on a 4-channel output (0=sine 1=triangle 2=sawtooth 3=pulse), so all four output jacks are live at once. Signal path: worklet → `${id}coreGate` (power gate, 0 while unpowered) → `${id}bus` (sequencer per-step gate) → a `ChannelSplitter(4)` → four tap gains (`Sin/Tri/Saw/Pulse`) → the jacks. Per-VCO `Tone.Signal`s sum into the worklet's a-rate params: `GlideBus` + `fm`(×500) → `slaveFreq` (Hz), `DetuneSig` → `slaveDetune` (cents), `WidthSig` + `pw` → `pulseWidth`. **SHAPE** knob phase-warps all four waveforms (pulse duty for the SQR out). **HARD SYNC** = the worklet's `syncEnabled` param: a master patched to SYNC IN resets the shared phase, syncing all four outs; SYNC OUT taps the SAW (sharp reset edge). **Known limitation:** the core is naive (non-band-limited) so high notes alias — PolyBLEP is a logged follow-up (VOX_PLAN Future Phases).
+**Engine (Moog Phase 68b — worklet CORE):** the VCO is no longer a `Tone.Oscillator`. Its core is the `hard-sync-worklet.js` AudioWorklet: **one phase accumulator emits all four waveforms simultaneously** on a 4-channel output (0=sine 1=triangle 2=sawtooth 3=pulse), so all four output jacks are live at once. Signal path: worklet → `${id}coreGate` (power gate, 0 while unpowered) → `${id}bus` (sequencer per-step gate) → a `ChannelSplitter(4)` → four tap gains (`Sin/Tri/Saw/Pulse`) → the jacks. Per-VCO `Tone.Signal`s sum into the worklet's a-rate params: `GlideBus` + `fm`(×500) → `slaveFreq` (Hz), `DetuneSig` → `slaveDetune` (cents), `WidthSig` + `pw` → `pulseWidth`. **SHAPE** knob phase-warps all four waveforms (pulse duty for the SQR out). **HARD SYNC** = the worklet's `syncEnabled` param: a master patched to SYNC IN resets the shared phase, syncing all four outs; SYNC OUT taps the SAW (sharp reset edge). **Band-limited (Vox Phase 138):** PolyBLEP at every jump and polyBLAMP at every slope corner (incl. the SHAPE bends), per voice slot; hard-sync resets stay naive, and the sync detector is one-shot (a band-limited master's drop spans two samples).
 
 ---
 
@@ -280,13 +280,13 @@ For MVP a single combined port is acceptable, but the distinction must be unders
 
 **Function:** The tone sculptor. Takes a harmonically rich waveform (Sawtooth is ideal) and removes frequencies above (or below) the Cutoff point. Resonance boosts the frequencies at the cutoff for the iconic Moog squelch. This is subtractive synthesis.
 
-**Filter Type:** **24 dB/octave Moog Ladder Filter** — a 4-pole lowpass design with distinctive resonance character. **[Note: Tone.js's built-in `Tone.Filter` uses a `BiquadFilterNode` which maxes at 12 dB/oct. For true Moog ladder sound, consider `Tone.Filter` at 24 dB or a custom `VoxLadderFilter` using cascaded biquads. Flag for Phase 3.]**
+**Filter Type (as built, Vox Phase 139):** a true 24 dB/oct transistor ladder — `public/ladder-worklet.js` (zero-delay-feedback, four trapezoidal one-poles, implicit inverted feedback k = 4.25·RES, `tanh` input drive, partial bass make-up). Each VCF is a shell of stable Tone nodes (`${id}` in, `${id}Out`, `${id}Cut` Signal, `${id}Res` Signal, `${id}Det` cents bus) that the worklet is spliced into once loaded (`wireLadder`, registry `n.ladderNodes`). Replaced `Tone.Filter` rolloff −24 (two stacked biquads → doubled resonance peak, no saturation).
 
 **Controls (as built — Moog Phase 70):**
 | Knob | Function |
 |---|---|
-| **Cutoff Frequency** | Exponential 20 Hz–20 kHz (`20 · 1000^knob`). Writes `filter.frequency` — the knob is its sole writer. |
-| **Resonance** | `Q = knob · 20` (floored 0.001 — Q=0 breaks the exponential ramp). |
+| **Cutoff Frequency** | Exponential 20 Hz–20 kHz (`20 · 1000^knob`). Writes `${id}Cut` (τ 20 ms) — the knob is its sole writer. |
+| **Resonance** | 0..1 → the ladder's feedback k = 4.25·knob (self-oscillates from ≈ 0.94). Writes `${id}Res`. |
 | **ENV AMT** | Attenuator on the ENV jack's cutoff depth. Sole writer of `vcfenv.gain`. At max, a peaking envelope lifts a fully-closed cutoff across the WHOLE knob range (`VCF_ENV_CENTS` ≈ 11959 cents ≈ 9.97 oct, derived from the cutoff span itself). |
 | ~~CV Attenuator~~ | **Not built** — declined Phase 70. CV 1/CV 2 carry a fixed `VCF_CV_CENTS` (≈5980, i.e. ±5 oct, half of ENV because CV is bipolar); depth belongs to the source's own level knob. Genuinely missing for fan-out and for level-less sources (ENV, seq/kbd pitch out, VCO outs) — revisit if those bite. |
 | ~~KBD tracking~~ | **Removed** Phase 70 — it was never wired, and keyboard tracking is a *Minimoog* feature, not a 904A one. |
@@ -295,7 +295,8 @@ For MVP a single combined port is acceptable, but the distinction must be unders
 | Port | Direction | Signal | Description |
 |---|---|---|---|
 | Audio IN (`-in`) | Input | AUDIO | From VCO, mixer, or another filter. |
-| CV 1 / CV 2 (`-cv1`/`-cv2`) | Input | CV — Continuous | Cutoff modulation, fixed depth. |
+| FREQ (`-cv1`, was "CV 1") | Input | CV — Continuous | Cutoff modulation, fixed depth (±1 → ±~5 oct). |
+| RES (`-cv2`, was "CV 2") | Input | CV — Continuous | **Resonance** modulation since Vox Phase 140 (±1 → ±0.5 of the RES travel, summed onto the knob, clamped 0..1; a-rate). Pre-140 racks/files: `migrateVcfCv2` (VoxShell) moves old CV 2 cables to CV 1 on read; the `vcfCv2: 'res'` marker on the rack record stops it re-running. |
 | ENV (`-env`) | Input | CV — Continuous | Cutoff modulation, depth set by ENV AMT. |
 | Audio OUT (`-out`) | Output | AUDIO | Filtered audio. |
 

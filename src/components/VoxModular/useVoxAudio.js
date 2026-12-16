@@ -1027,11 +1027,59 @@ const VCF_CUTOFF_RATIO  = 1000;                 // 20 Hz → 20 kHz
 // range — i.e. the whole 20 Hz → 20 kHz span, ~9.97 octaves. Anything less and the
 // knob at max still feels weak, which is what a 6000-cent (5-octave) cap did.
 const VCF_ENV_CENTS = Math.round(1200 * Math.log2(VCF_CUTOFF_RATIO));  // ≈ 11959
-// CV 1 / CV 2 are BIPOLAR (an LFO swings ±1), so half the span each way already
-// covers the full range end-to-end — deliberately not the same number as ENV.
+// CV 1 is BIPOLAR (an LFO swings ±1), so half the span each way already covers the
+// full range end-to-end — deliberately not the same number as ENV. (CV 2 was a second
+// cutoff input with this depth until Vox Phase 140 made it the RES CV.)
 const VCF_CV_CENTS  = Math.round(VCF_ENV_CENTS / 2);                   // ≈ 5980, ±~5 oct
 // ENV AMT knob (0–1) → the ENV-jack scaler's gain, in cents.
 const vcfEnvAmtCents = (amt) => Math.max(0, Math.min(1, amt)) * VCF_ENV_CENTS;
+
+// ── Ladder VCF (Vox Phase 139, public/ladder-worklet.js) ──
+// The VCF's sound comes from an AudioWorklet that loads asynchronously, so every VCF
+// is a "shell" of stable Tone nodes that exist from the start — cables, knobs and a
+// saved rack restore all land on these — and wireLadder() splices the worklet core
+// in once its module has loaded (the hard-sync VCO pattern). Until then the VCF is
+// silent (as the VCOs are before their own core loads).
+//   ${id}      Gain    audio IN (jack dest)       ${id}Out  Gain    audio OUT (jack node)
+//   ${id}Cut   Signal  cutoff Hz (CUTOFF knob)    ${id}Res  Signal  0..1 (RES knob)
+//   ${id}Det   Gain    detune bus, cents (CV 1 / CV 2 / ENV scalers sum here)
+// Each Signal/bus is the sole driver of its worklet param (intrinsic 0) — single
+// writer per node: the knob setters write the Signals, never the worklet.
+function makeLadderShell(id) {
+  return {
+    [id]:          new Tone.Gain(1),
+    [`${id}Out`]:  new Tone.Gain(1),
+    [`${id}Cut`]:  new Tone.Signal(VCF_CUTOFF_MIN_HZ * VCF_CUTOFF_RATIO),   // open, like the old filter's 20 kHz
+    [`${id}Res`]:  new Tone.Signal(0),
+    [`${id}Det`]:  new Tone.Gain(1),
+  };
+}
+function wireLadder(n, id) {
+  // Stereo in/out (a key-panned VCO or stereo mixer keeps its image); a mono patch is
+  // upmixed to identical L/R, which the worklet computes once and copies.
+  const node = Tone.context.createAudioWorkletNode('ladder-processor', {
+    numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+    channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers',
+  });
+  n[id].connect(node);
+  node.connect(n[`${id}Out`].input);
+  n[`${id}Cut`].connect(node.parameters.get('cutoff'));
+  n[`${id}Det`].connect(node.parameters.get('detune'));
+  n[`${id}Res`].connect(node.parameters.get('resonance'));
+  n[`${id}cv2`]?.connect(node.parameters.get('resonance'));   // RES CV jack sums onto the knob
+  return node;
+}
+// CV 2 drives RESONANCE (Vox Phase 140; it was a second cutoff input). A bipolar
+// LFO at ±1 swings RES ±0.5 of the knob's travel around wherever the knob sits; an
+// envelope (0..1) adds up to half the travel. The worklet clamps the sum to 0..1.
+const VCF_RES_CV = 0.5;
+// CUTOFF knob → Hz. setTargetAtTime (τ 20 ms) — glides, never a step, and never an
+// exponential ramp from a near-zero value.
+function setLadderCutoff(n, id, knob) {
+  const sig = n[`${id}Cut`];
+  if (!sig) return;
+  sig.setTargetAtTime(VCF_CUTOFF_MIN_HZ * Math.pow(VCF_CUTOFF_RATIO, knob), Tone.now(), 0.02);
+}
 
 // ── VCA CV chain (Phase 71 · CV 2 added Phase 77) ─────────────────────────────
 // The -cv jack used to land straight on the Tone.Gain's `gain` param, which left
@@ -1266,20 +1314,21 @@ function buildJackMap(n) {
     'voc-carr-in': { type: 'in',  dest: n.vocCarrIn },
     'voc-out':     { type: 'out', node: n.vocVolume },
     // ── VCF ──  (Phase 70: all three CV inputs are CENTS scalers → filter.detune)
-    // cv1/cv2 → vcfcv1/vcfcv2 Gain(VCF_CV_CENTS): CV ±1 → ±~5 octaves of cutoff
+    // cv1 → vcfcv1 Gain(VCF_CV_CENTS): CV ±1 → ±~5 octaves of cutoff
+    // cv2 → vcfcv2 Gain(VCF_RES_CV): the RES CV (Vox Phase 140) → the ladder's resonance
     // env     → vcfenv, gain owned by the ENV AMT knob: at max, env 0→1 sweeps the
     //           cutoff across its ENTIRE 20 Hz–20 kHz range (VCF_ENV_CENTS)
     'vcf-in':  { type: 'in',  dest: n.vcf },
     'vcf-cv1': { type: 'in',  dest: n.vcfcv1 },
     'vcf-cv2': { type: 'in',  dest: n.vcfcv2 },
     'vcf-env': { type: 'in',  dest: n.vcfenv },
-    'vcf-out': { type: 'out', node: n.vcf },
+    'vcf-out': { type: 'out', node: n.vcfOut },
     // ── VCF 2 ──
     'vcf2-in':  { type: 'in',  dest: n.vcf2 },
     'vcf2-cv1': { type: 'in',  dest: n.vcf2cv1 },
     'vcf2-cv2': { type: 'in',  dest: n.vcf2cv2 },
     'vcf2-env': { type: 'in',  dest: n.vcf2env },
-    'vcf2-out': { type: 'out', node: n.vcf2 },
+    'vcf2-out': { type: 'out', node: n.vcf2Out },
     // ── VCA ──
     // -cv lands on the ENV AMT attenuator, never on `gain` directly (see buildVcaCv).
     // -out taps the VCA itself on every instance. It used to tap seqGateNode for
@@ -1667,6 +1716,7 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
   // can mint a worklet for VCOs added later. dynVcoSyncRef tracks each dynamic
   // VCO's HARD SYNC toggle across power cycles (the static VCOs use 5 dedicated refs).
   const wireHardSyncRef = useRef(null);
+  const wireLadderRef   = useRef(null);    // Vox Phase 139 — mints a VCF added after the ladder worklet loaded
   const wireEnvFollowRef = useRef(null);   // Phase 84 — wires a vocoder added after the worklet loaded
   const dynVcoSyncRef   = useRef({});
   // Persists each quantizer's latest config (keyed by qid) so it can be flushed
@@ -2236,8 +2286,10 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       noise2PGain: new Tone.Gain(1),
       noise3WGain: new Tone.Gain(1),
       noise3PGain: new Tone.Gain(1),
-      vcf:         new Tone.Filter({ frequency: 20000, type: 'lowpass', rolloff: -24 }),
-      vcf2:        new Tone.Filter({ frequency: 20000, type: 'lowpass', rolloff: -24 }),
+      // VCF = the ladder worklet (Vox Phase 139) wrapped in stable Tone nodes so
+      // cables and knobs work before it loads (see makeLadderShell / wireLadder).
+      ...makeLadderShell('vcf'),
+      ...makeLadderShell('vcf2'),
       vca:         new Tone.Gain(1.0),
       vca2:        new Tone.Gain(1.0),
       vca3:        new Tone.Gain(1.0),
@@ -2432,7 +2484,7 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       // (32–1046 Hz) and patches here; multiplying by 500 would wreck it.
       // vco?-fm (FM / LFO mod) goes through a ×500 scaler: LFO at depth=1 → ±500 Hz.
       //
-      // VCF cv1/cv2/env are CENTS scalers feeding filter.detune (Phase 70) — see
+      // VCF cv1/env are CENTS scalers feeding the ladder's detune bus (Phase 70; cv2 = RES CV since Vox Phase 140) — see
       // VCF_CV_CENTS. The env scaler's gain is owned by the ENV AMT knob and is
       // initialised at the knob's default (0.5) so the mount-time param write is a no-op.
       // FM chain per VCO (Phase 70): the JACK now lands on `${id}fmIn` (unity), which
@@ -2456,10 +2508,10 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       vco4fm: new Tone.Gain(500),
       vco5fm: new Tone.Gain(500),
       vcfcv1: new Tone.Gain(VCF_CV_CENTS),
-      vcfcv2: new Tone.Gain(VCF_CV_CENTS),
+      vcfcv2: new Tone.Gain(VCF_RES_CV),     // RES CV (Vox Phase 140), not cutoff
       vcfenv: new Tone.Gain(vcfEnvAmtCents(0.5)),
       vcf2cv1: new Tone.Gain(VCF_CV_CENTS),
-      vcf2cv2: new Tone.Gain(VCF_CV_CENTS),
+      vcf2cv2: new Tone.Gain(VCF_RES_CV),
       vcf2env: new Tone.Gain(vcfEnvAmtCents(0.5)),
 
       // 914 Fixed Filter Bank — parallel bandpass architecture.
@@ -2581,13 +2633,13 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       n[`${v}fmIn`].connect(n[`${v}fmAnalyser`]);
     }
 
-    // → detune (cents), not frequency (Hz): exponential cutoff modulation. Phase 70.
-    n.vcfcv1.connect(n.vcf.detune);
-    n.vcfcv2.connect(n.vcf.detune);
-    n.vcfenv.connect(n.vcf.detune);
-    n.vcf2cv1.connect(n.vcf2.detune);
-    n.vcf2cv2.connect(n.vcf2.detune);
-    n.vcf2env.connect(n.vcf2.detune);
+    // → the ladder's detune bus (cents), not frequency (Hz): exponential cutoff
+    // modulation. Phase 70; bus since Vox Phase 139.
+    n.vcfcv1.connect(n.vcfDet);
+    n.vcfenv.connect(n.vcfDet);
+    n.vcf2cv1.connect(n.vcf2Det);
+    n.vcf2env.connect(n.vcf2Det);
+    // CV 2 → RESONANCE (Vox Phase 140) — wired straight to the ladder's param in wireLadder.
 
     // I/O channel gains → master: each channel has its own Gain node so the
     // 4-channel mixer faders are independent. Meters tap from the channel output
@@ -3364,6 +3416,24 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       console.warn('[VoxAudio] Envelope-follower worklet unavailable, using symmetric filters:', err);
     }));
 
+    // Ladder VCF cores (Vox Phase 139). Registry assigned synchronously (removeModule
+    // and the unmount sweep read it); one worklet per VCF, minted at load for the
+    // statics + dynamics that already exist, inline in addModule afterwards.
+    const ladderNodes = {};
+    n.ladderNodes = ladderNodes;
+    workletLoads.push(rawCtx.audioWorklet.addModule('/ladder-worklet.js').then(() => {
+      if (nodesRef.current !== n) return;
+      const wire = (id) => {
+        if (ladderNodes[id] || !n[id]) return;
+        ladderNodes[id] = wireLadder(n, id);
+      };
+      ['vcf', 'vcf2'].forEach(wire);
+      dynInstancesRef.current.forEach((inst, id) => { if (inst.type === 'vcf') wire(id); });
+      wireLadderRef.current = wire;
+    }).catch(err => {
+      console.warn('[VoxAudio] Ladder filter worklet unavailable — VCFs are silent:', err);
+    }));
+
     workletLoads.push(rawCtx.audioWorklet.addModule('/hard-sync-worklet.js').then(() => {
       if (nodesRef.current !== n) return;
 
@@ -3479,6 +3549,8 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
       });
       wireHardSyncRef.current = null; // a remount must never wire against this mount's disposed nodes
       Object.values(hardSyncNodes).forEach(node => { try { node.disconnect(); } catch (_) {} });
+      wireLadderRef.current = null;
+      Object.values(ladderNodes).forEach(node => { try { node.disconnect(); } catch (_) {} });
       wireQntRef.current = null; // a remount must never wire against this mount's disposed nodes
       Object.values(qntNodes).forEach(node => { try { node.disconnect(); } catch (_) {} });
       Object.values(n).forEach(node => {
@@ -3923,25 +3995,26 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
 
     if (type === 'vcf') {
       const id = `vcf${num}`;
-      n[id]          = new Tone.Filter({ frequency: 20000, type: 'lowpass', rolloff: -24 });
-      // Cents scalers → detune (exponential cutoff modulation) — mirrors the statics. Phase 70.
+      const shell = makeLadderShell(id);           // ladder core wrapper (Vox Phase 139)
+      Object.assign(n, shell);
+      // Cents scalers → the detune bus (exponential cutoff modulation) — mirrors the statics. Phase 70.
       n[`${id}cv1`]  = new Tone.Gain(VCF_CV_CENTS);
-      n[`${id}cv2`]  = new Tone.Gain(VCF_CV_CENTS);
+      n[`${id}cv2`]  = new Tone.Gain(VCF_RES_CV);      // RES CV (Vox Phase 140)
       n[`${id}env`]  = new Tone.Gain(vcfEnvAmtCents(0.5));
-      n[`${id}cv1`].connect(n[id].detune);
-      n[`${id}cv2`].connect(n[id].detune);
-      n[`${id}env`].connect(n[id].detune);
+      n[`${id}cv1`].connect(n[`${id}Det`]);
+      n[`${id}env`].connect(n[`${id}Det`]);
       const jackEntries = {
         [`${id}-in`]:  { type: 'in',  dest: n[id] },
         [`${id}-cv1`]: { type: 'in',  dest: n[`${id}cv1`] },
         [`${id}-cv2`]: { type: 'in',  dest: n[`${id}cv2`] },
         [`${id}-env`]: { type: 'in',  dest: n[`${id}env`] },
-        [`${id}-out`]: { type: 'out', node: n[id] },
+        [`${id}-out`]: { type: 'out', node: n[`${id}Out`] },
       };
       jackMapRef.current = { ...jackMapRef.current, ...jackEntries };
       dynInstancesRef.current.set(id, { type, num,
-        nodeNames: [id, `${id}cv1`, `${id}cv2`, `${id}env`],
+        nodeNames: [...Object.keys(shell), `${id}cv1`, `${id}cv2`, `${id}env`],
         sourceNames: [], jackIds: Object.keys(jackEntries) });
+      wireLadderRef.current?.(id);   // module loaded → mint the core now; else the load sweep does
       return { id, num };
     }
 
@@ -4917,8 +4990,8 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
     if (!inst || !n) return;
     switch (inst.type) {
       case 'vcf':
-        if (params.cutoff    !== undefined) n[id].frequency.setTargetAtTime(20 * Math.pow(1000, params.cutoff), Tone.now(), 0.02);
-        if (params.resonance !== undefined) safeRamp(n[id].Q, Math.max(0.001, params.resonance * 20));
+        if (params.cutoff    !== undefined) setLadderCutoff(n, id, params.cutoff);
+        if (params.resonance !== undefined) safeRamp(n[`${id}Res`], Math.max(0, Math.min(1, params.resonance)));
         if (params.envAmt    !== undefined) safeRamp(n[`${id}env`].gain, vcfEnvAmtCents(params.envAmt));
         break;
       case 'vca':
@@ -5065,6 +5138,11 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
     if (hs) {
       try { hs.disconnect(); } catch (_) {}
       delete n.hardSyncNodes[id];
+    }
+    const ld = n.ladderNodes?.[id];   // ladder VCF core (Vox Phase 139) — same rule
+    if (ld) {
+      try { ld.disconnect(); } catch (_) {}
+      delete n.ladderNodes[id];
     }
     // Vocoder: sever the shared mic fan-out INTO this instance BEFORE disposal —
     // node.disconnect() only drops a node's own outputs, never its inputs, so a
@@ -5758,23 +5836,22 @@ const triggerEnvOneShot = (env, time, velocity = 1) => {
   const updateChorusParams = useCallback((p) => applyChorusParams('chorus', p), [applyChorusParams]);
 
   // Update VCF audio parameters — single writer per node.
-  // cutoff    (0–1) → exponential 20 Hz–20 kHz  (20 * 1000^cutoff)
-  // resonance (0–1) → Q 0–20; floored at 0.001 — Q=0 fails exponential ramp.
-  // cutoff uses setTargetAtTime (frequency params dispatch rampTo → exponential, unsafe near 0).
+  // cutoff    (0–1) → exponential 20 Hz–20 kHz  (20 * 1000^cutoff) → the ladder's Cut Signal
+  // resonance (0–1) → the ladder's Res Signal (the worklet maps it to feedback k; Vox Phase 139)
   // envAmt    (0–1) → the ENV-jack cents scaler (Phase 70); this knob is its SOLE writer.
   const updateVcfParams = useCallback(({ cutoff, resonance, envAmt } = {}) => {
     const n = nodesRef.current;
     if (!n) return;
-    if (cutoff    !== undefined) n.vcf.frequency.setTargetAtTime(20 * Math.pow(1000, cutoff), Tone.now(), 0.02);
-    if (resonance !== undefined) safeRamp(n.vcf.Q, Math.max(0.001, resonance * 20));
+    if (cutoff    !== undefined) setLadderCutoff(n, 'vcf', cutoff);
+    if (resonance !== undefined) safeRamp(n.vcfRes, Math.max(0, Math.min(1, resonance)));
     if (envAmt    !== undefined) safeRamp(n.vcfenv.gain, vcfEnvAmtCents(envAmt));
   }, []);
 
   const updateVcf2Params = useCallback(({ cutoff, resonance, envAmt } = {}) => {
     const n = nodesRef.current;
     if (!n) return;
-    if (cutoff    !== undefined) n.vcf2.frequency.setTargetAtTime(20 * Math.pow(1000, cutoff), Tone.now(), 0.02);
-    if (resonance !== undefined) safeRamp(n.vcf2.Q, Math.max(0.001, resonance * 20));
+    if (cutoff    !== undefined) setLadderCutoff(n, 'vcf2', cutoff);
+    if (resonance !== undefined) safeRamp(n.vcf2Res, Math.max(0, Math.min(1, resonance)));
     if (envAmt    !== undefined) safeRamp(n.vcf2env.gain, vcfEnvAmtCents(envAmt));
   }, []);
 

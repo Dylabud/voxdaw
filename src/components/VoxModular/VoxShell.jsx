@@ -530,8 +530,11 @@ function VcfModule({ onParamUpdate, number = 1 }) {
           <PlateDivider />
           <div className={styles.jackRow}>
             <Jack id={`${p}-in`}  label="IN" />
-            <Jack id={`${p}-cv1`} label="CV 1" />
-            <Jack id={`${p}-cv2`} label="CV 2" />
+            {/* CV 1 = cutoff, CV 2 = resonance (Vox Phase 140). Jack ids stay cv1/cv2
+                so saved cables keep their addresses; labels no longer than "CV 1" so
+                the row can't widen (the fit() oscillation trap). */}
+            <Jack id={`${p}-cv1`} label="FREQ" />
+            <Jack id={`${p}-cv2`} label="RES" />
             <Jack id={`${p}-env`} label="ENV" />
             <Jack id={`${p}-out`} label="OUT" />
           </div>
@@ -1096,15 +1099,41 @@ const LEGACY_RACK_DYN_V1_KEY = 'moog-rack-dyn-v1';
 // there only churns Layerize passes and makes scrolling choppy. Between the
 // default 1799 and a genuinely large rack's 3415; layout px, zoom-independent.
 const CULL_MIN_NATH = 2500;
+// Vox Phase 140: a VCF's CV 2 jack used to be a second CUTOFF input; it now drives
+// RESONANCE. Racks saved before that (no `vcfCv2: 'res'` marker — localStorage, a
+// .voxmod/.moog file) have every cable on a VCF CV 2 moved to that VCF's CV 1, which
+// sums onto cutoff with the same depth CV 2 had, so an old patch sounds exactly as
+// it did (an input takes any number of cables). The marker rides every later write
+// and every saved setup, so a cable patched into the new RES jack is never moved.
+// Edge case: the same source already on CV 1 too (a doubled-depth patch) — a second
+// identical cable can't exist, so that one stays on CV 2 (now RES).
+const VCF_CV2_RE = /^vcf\d*-cv2$/;
+export function migrateVcfCv2(rack) {
+  if (!rack || rack.vcfCv2 === 'res') return rack;
+  const cables = Array.isArray(rack.cables) ? rack.cables : [];
+  const keys = new Set(cables.map(c => `${c.from}→${c.to}`));
+  const moved = cables.map(c => {
+    const end = VCF_CV2_RE.test(c.to) ? 'to' : VCF_CV2_RE.test(c.from) ? 'from' : null;
+    if (!end) return c;
+    const next = { ...c, [end]: c[end].replace(/-cv2$/, '-cv1') };
+    const k = `${next.from}→${next.to}`, kRev = `${next.to}→${next.from}`;
+    if (keys.has(k) || keys.has(kRev)) return c;
+    keys.add(k);
+    return next;
+  });
+  return { ...rack, cables: moved, vcfCv2: 'res' };
+}
 function readRackStore() {
   try {
     const v2 = JSON.parse(localStorage.getItem(RACK_STORE_KEY)
                        ?? localStorage.getItem(LEGACY_RACK_STORE_KEY) ?? 'null');
-    if (v2) return { modules: v2.modules ?? [], cables: v2.cables ?? [], settings: v2.settings ?? {} };
+    if (v2) return migrateVcfCv2({ modules: v2.modules ?? [], cables: v2.cables ?? [], settings: v2.settings ?? {}, vcfCv2: v2.vcfCv2 });
     const v1 = JSON.parse(localStorage.getItem(LEGACY_RACK_DYN_V1_KEY) ?? 'null');
-    if (v1) return { modules: v1.modules ?? [], cables: [], settings: {} }; // v1: types only → ids re-mint
+    if (v1) return { modules: v1.modules ?? [], cables: [], settings: {}, vcfCv2: 'res' }; // v1: types only → ids re-mint
   } catch (_) {}
-  return { modules: [], cables: [], settings: {} };
+  // vcfCv2 marker on fresh/v1 racks too: their first write carries it, so a cable
+  // patched into a VCF's RES jack later is never mistaken for a pre-140 one.
+  return { modules: [], cables: [], settings: {}, vcfCv2: 'res' };
 }
 // Undo/redo (Phase 107): EVERY rack write — knob/switch settings, cables, the
 // module list — funnels through updateRackStore, so the history recorder hooks
@@ -3912,6 +3941,7 @@ export default function VoxShell({ onNavigateHome, onBusReady, recordingActiveRe
           modules:  parsed.modules  ?? [],
           cables:   parsed.cables   ?? [],
           settings: parsed.settings ?? {},
+          ...(parsed.vcfCv2 ? { vcfCv2: parsed.vcfCv2 } : {}),   // a pre-140 file migrates on read (migrateVcfCv2)
         }));
         try { sessionStorage.setItem('voxdaw-return-page', 'voxmodular'); } catch (_) {}
         window.location.reload();

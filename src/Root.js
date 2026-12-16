@@ -155,6 +155,7 @@ export default function Root() {
             ensureVoxApi={ensureVoxApi}
             onOpenVox={() => navigate('voxmodular')}
             pendingProject={pendingProject}
+            active={page === 'workstation'}
           />
         </div>
       )}

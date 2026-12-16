@@ -187,7 +187,7 @@ const transposeWithRetarget = (prev, hit, semis) => {
   return rt.size ? next.map(n => rt.has(n.id) ? { ...n, glide: rt.get(n.id) } : n) : next;
 };
 
-export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle, setVoxRecordingActive, getVoxApi, ensureVoxApi, onOpenVox, pendingProject }) {
+export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle, setVoxRecordingActive, getVoxApi, ensureVoxApi, onOpenVox, pendingProject, active = true }) {
   const [isPlaying,      setIsPlaying]      = useState(false);
   const [tracks,         setTracks]         = useState([]);
   const [regions,        setRegions]        = useState([]);
@@ -494,7 +494,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
       newInstrIds.forEach(addToLibrary);
     }
     Tone.Transport.stop();
-    setIsPlaying(false);
+    setPlaying(false);
     setEditingTrackId(null);
     setSelectedRegionIds(new Set());
     setProjectName(data.name ?? 'untitled');
@@ -530,7 +530,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
     nextNoteIdRef.current   = data.nextNoteId ?? 0;
     nextAutomationIdRef.current = data.nextAutomationId ?? 1;
     nextGroupIdRef.current  = data.nextGroupId ?? 1;
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- setPlaying is stable and declared below (a dep here would hit it before it exists)
 
   // ONE payload builder shared by save, .voxdaw export, and the audio-export
   // preview stamp — the preview-freshness contract compares hashProjectData of
@@ -981,10 +981,26 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
   // Does NOT call Tone.start(); the user-gesture path (handlePlayPause, RegionEditor preview)
   // already handles that. Stops Transport + disposes nodes on unmount → clean handoff to VoxTool.
   const {
-    silenceAll, recomputeFades, loadingTrackIds,
+    silenceAll, recomputeFades, loadingTrackIds, setPlaybackOn,
     auditionAttack, auditionRelease, auditionReleaseAll, auditionPrime,
     applyAutomationValue, sampleSetsVersion,
   } = useWorkstationAudio({ tracks, regions, notes, bpm, performanceQuality, globalAutomations, groups });
+
+  // Workstation playback on/off. The Transport is SHARED with the Vox Modular (its
+  // POWER ON starts it, its sequencers ride it), so "the Transport is running" no
+  // longer means "the project is playing". This is the one place that says the
+  // project plays: it flips the audio hook's gate (notes + audio regions stay
+  // silent while off) and the Play button together. Call it with true BEFORE
+  // Transport.start. parkedTicksRef = where the playhead stood when playback went
+  // off, so Play can rejoin from there if the Vox kept the clock running.
+  const wsPlayingRef   = useRef(false);
+  const parkedTicksRef = useRef(0);
+  const setPlaying = useCallback((on) => {
+    wsPlayingRef.current = on;
+    setPlaybackOn(on);
+    if (!on) parkedTicksRef.current = Tone.Transport.ticks;
+    setIsPlaying(on);
+  }, [setPlaybackOn]);
 
   // ── History recorder ────────────────────────────────────────
   // Passive: records AFTER React commits, so multi-setter actions (e.g. split =
@@ -2717,7 +2733,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
         Tone.Transport.ticks = maxTicks;
         Tone.Transport.pause();
         silenceAll();
-        setIsPlaying(false);
+        setPlaying(false);
         updatePlayhead();
         return;
       }
@@ -2726,7 +2742,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
     };
     rafRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafRef.current);
-  }, [isPlaying, updatePlayhead, silenceAll]);
+  }, [isPlaying, updatePlayhead, silenceAll, setPlaying]);
 
   const handlePlayPause = useCallback(async () => {
     // The photograph needs the Transport stopped: the rack's sequencers ride it and
@@ -2738,28 +2754,50 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
     await Tone.start();
     // No direct Transport.bpm write — recomputeFades → recomputeTempo (the
     // signal's single writer) re-anchors the bpm curve on the resume branch.
-    if (Tone.Transport.state === 'started') {
+    if (wsPlayingRef.current) {
       Tone.Transport.pause();
       silenceAll();
-      setIsPlaying(false);
+      setPlaying(false);
       updatePlayhead();
+    } else if (Tone.Transport.state === 'started') {
+      // The Vox Modular is running the shared clock (it was powered on while the
+      // project was stopped). Join it from where our playhead stands, without
+      // stopping it — pausing would freeze the Vox sequencers.
+      silenceAll();
+      setPlaying(true);
+      Tone.Transport.ticks = parkedTicksRef.current;
+      recomputeFades();
     } else {
       silenceAll(); // kill any stale voice ringing from a prior position before resuming
+      setPlaying(true);
       recomputeFades();
       Tone.Transport.start();
-      setIsPlaying(true);
     }
-  }, [updatePlayhead, silenceAll, recomputeFades, showToast]);
+  }, [updatePlayhead, silenceAll, recomputeFades, showToast, setPlaying]);
 
   const handleStop = useCallback(() => {
     Tone.Transport.stop();
     silenceAll();
     recomputeFades();
-    setIsPlaying(false);
+    setPlaying(false);
     if (playheadRef.current)          playheadRef.current.style.transform          = 'translateX(0px)';
     if (pianoRollPlayheadRef.current) pianoRollPlayheadRef.current.style.transform = 'translateX(0px)';
     if (timeRef.current)              timeRef.current.textContent                  = '00:00:00';
-  }, [silenceAll, recomputeFades]);
+  }, [silenceAll, recomputeFades, setPlaying]);
+
+  // Leaving the Workstation stops the project (Root keeps this page mounted under
+  // display:none, so nothing ever unmounts). Kept: the playhead's place, and a Vox
+  // take in progress — an AUDIO take deliberately keeps recording while you go
+  // tweak the rack. If the Vox is powered it keeps the shared clock running (its
+  // sequencers ride it); the project just goes silent through the gate.
+  useEffect(() => {
+    if (active || !wsPlayingRef.current) return;
+    if (voxRecordingRef.current || voxCountingInRef.current || voxStartingRef.current || voxFreezingRef.current) return;
+    if (!getVoxApi?.()?.isPowered?.()) Tone.Transport.pause();
+    silenceAll();
+    setPlaying(false);
+    updatePlayhead();
+  }, [active]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Vox Modular takes (Vox Phases 130–132) ─────────────────────
   // A take records what the rack PLAYS as notes — keys on the Vox keyboard
@@ -3101,7 +3139,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
       // End the take — stop the shared transport (Vox Modular seq + backing) and playhead.
       try { Tone.Transport.stop(); } catch (_) {}
       silenceAll();
-      setIsPlaying(false);
+      setPlaying(false);
       updatePlayhead();
       // Power down only once the take is safe: an audio take after its last frame
       // arrives (endTime is a look-ahead in the future); a notes take after its
@@ -3237,8 +3275,8 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
           const t = Tone.now();
           cap.startTime = t;
           cap.capture.begin(Math.round(t * cap.capture.sampleRate));
+          setPlaying(true);
           Tone.Transport.start(t);
-          setIsPlaying(true);
           return;
         }
 
@@ -3275,9 +3313,9 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
         // Start the shared transport — backing timeline + Vox Modular sequence play in
         // sync from the bar; mirrors handlePlayPause's start branch.
         silenceAll();
+        setPlaying(true);
         recomputeFades();
         Tone.Transport.start();
-        setIsPlaying(true);
       }, countInMs);
     } catch (err) {
       clearTimeout(voxPowerTimerRef.current);
@@ -3289,7 +3327,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
       powerBackOff();
       setToastMessage(`Modular recording error: ${err.message}`);
     }
-  }, [getVoxApi, ensureVoxApi, setVoxRecordingActive, bpm, silenceAll, recomputeFades, updatePlayhead, finishVoxTake, finishAudioTake, showToast]);
+  }, [getVoxApi, ensureVoxApi, setVoxRecordingActive, bpm, silenceAll, recomputeFades, updatePlayhead, finishVoxTake, finishAudioTake, showToast, setPlaying]);
 
   // Other pages show the take and can stop it (VoxRecIndicator, Phase 134).
   useEffect(() => { setVoxRecControl(handleVoxRecord); }, [handleVoxRecord]);
@@ -3352,6 +3390,7 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
       Tone.Transport.ticks = Math.round(Math.max(0, x / pixelsPerMeasure) * 4 * Tone.Transport.PPQ);
     }
     silenceAll(); // cut any voice still ringing from the pre-seek position (ghost note)
+    if (!wsPlayingRef.current) parkedTicksRef.current = Tone.Transport.ticks;
     recomputeFades();
     updatePlayhead();
   }, [updatePlayhead, snapEnabled, pixelsPerMeasure, recomputeFades, silenceAll]);
@@ -3576,6 +3615,9 @@ export default function WorkstationShell({ onNavigateHome, theme, onThemeToggle,
       const ae = document.activeElement;
       if (ae && ae !== document.body && typeof ae.blur === 'function') ae.blur();
       if (e.repeat) return;
+      // While a take is photographed Space is the Wicks runner's jump (Vox Phase 136),
+      // not a "playback is paused" toast on every hop.
+      if (voxFreezingRef.current) return;
       handlePlayPause();
     };
     const onKeyUp = (e) => {
